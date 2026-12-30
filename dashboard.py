@@ -96,6 +96,16 @@ def resolve_pump_mode(selected_mode: str, compute_load_pct: int, cooling_demand_
     return "Low"
 
 
+def heat_transport_capacity_kw(flow_gpm: float, temperature_rise_c: float) -> float:
+    """Estimate sensible heat carried by water, assuming US gallons.
+
+    Use rho ≈ 1 kg/L and cp ≈ 4.185 kJ/(kg K). This is a simplified
+    snapshot bound for the modeled cooling loop, not a heat-exchanger model.
+    """
+    flow_kg_s = max(flow_gpm, 0.0) * 3.785411784 / 60.0
+    return flow_kg_s * 4.185 * max(temperature_rise_c, 0.0)
+
+
 def build_reading() -> dict:
     """Generate one controlled simulation snapshot for operator training behavior."""
     compute_load_pct = int(st.session_state.compute_load)
@@ -133,7 +143,7 @@ def build_reading() -> dict:
         + (0.06 * compute_load_pct)
     ) * pressure_factor + random.uniform(-1.4, 1.4)
 
-    recovered_heat_kw = 340 + (6.0 * compute_load_pct) + (1.6 * cooling_demand_pct) + random.uniform(-30.0, 30.0)
+    requested_recovery_kw = 340 + (6.0 * compute_load_pct) + (1.6 * cooling_demand_pct) + random.uniform(-30.0, 30.0)
 
     # Tank level starts from the operator-selected baseline and then evolves over time.
     target_tank = float(st.session_state.starting_tank_level)
@@ -145,13 +155,6 @@ def build_reading() -> dict:
     current_tank = clamp(current_tank + tank_delta + random.uniform(-0.3, 0.3), 20.0, 100.0)
     st.session_state.tank_level_state = current_tank
 
-    # Heat-reuse demand draws thermal storage over time.
-    storage_state = float(st.session_state.thermal_storage_state)
-    storage_charge = max(recovered_heat_kw, 0.0) / 700.0
-    storage_draw = (0.045 * heat_reuse_demand_pct) + (0.005 * compute_load_pct)
-    storage_state = clamp(storage_state + storage_charge - storage_draw + random.uniform(-0.4, 0.4), 0.0, 100.0)
-    st.session_state.thermal_storage_state = storage_state
-
     if pump_failure:
         water_flow_gpm *= 0.35
         pump_pressure_psi *= 0.42
@@ -160,11 +163,24 @@ def build_reading() -> dict:
     supply_temp_c = round(clamp(supply_temp_c, 16.0, 23.0), 1)
     return_temp_c = round(clamp(return_temp_c, 21.0, 38.0), 1)
     pump_pressure_psi = round(clamp(pump_pressure_psi, 8.0, 65.0), 1)
-    recovered_heat_kw = int(round(clamp(recovered_heat_kw, 120.0, 1100.0)))
     tank_level_pct = int(round(current_tank))
-    thermal_storage_pct = int(round(storage_state))
+    temperature_rise_c = round(max(return_temp_c - supply_temp_c, 0.0), 1)
 
-    temperature_rise_c = round(clamp(return_temp_c - supply_temp_c, 3.0, 16.0), 1)
+    # Apply the physical ceiling after faults and rounding. Round the bound
+    # down rather than reporting more heat than the water can transport.
+    heat_capacity_kw = heat_transport_capacity_kw(water_flow_gpm, temperature_rise_c)
+    recovered_heat_kw = min(
+        int(round(clamp(requested_recovery_kw, 0.0, 1100.0))),
+        int(heat_capacity_kw),
+    )
+
+    # Heat-reuse demand draws thermal storage over time.
+    storage_state = float(st.session_state.thermal_storage_state)
+    storage_charge = max(recovered_heat_kw, 0.0) / 700.0
+    storage_draw = (0.045 * heat_reuse_demand_pct) + (0.005 * compute_load_pct)
+    storage_state = clamp(storage_state + storage_charge - storage_draw + random.uniform(-0.4, 0.4), 0.0, 100.0)
+    st.session_state.thermal_storage_state = storage_state
+    thermal_storage_pct = int(round(storage_state))
 
     return {
         "timestamp": datetime.now(),
